@@ -1,0 +1,17 @@
+.git
+.gitignore
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/.DS_Store
+data/
+data-demo/
+**/monitor.db*
+**/history.json
+**/history.tmp
+tests/
+**/*.md
+.env
+.env.*
+docker-compose.yml
+Dockerfile

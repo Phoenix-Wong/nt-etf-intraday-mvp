@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS & Editor
+.DS_Store
+
+# Runtime data & local secrets
+data/
+data-demo/
+**/monitor.db*
+**/history.json
+**/history.tmp
+.env
+.env.*
+
+# Temporary test/browser artifacts
+.playwright-mcp/
+chart-full*.png

@@ -1,0 +1,14 @@
+services:
+  monitor:
+    build: .
+    image: nt-etf-intraday-mvp:latest
+    container_name: nt-etf-intraday-mvp
+    restart: unless-stopped
+    ports:
+      - "${MONITOR_BIND_HOST:-127.0.0.1}:${MONITOR_PORT:-8765}:8765"
+    environment:
+      TZ: Asia/Shanghai
+      MONITOR_INTERVAL: "${MONITOR_INTERVAL:-15}"
+    volumes:
+      - ./data:/app/data
+    stop_grace_period: 15s
