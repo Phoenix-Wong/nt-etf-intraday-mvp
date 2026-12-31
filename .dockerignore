@@ -8,6 +8,7 @@ data/
 data-demo/
 **/monitor.db*
 **/history.json
+**/history.json.migrated
 **/history.tmp
 tests/
 **/*.md

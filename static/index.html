@@ -150,6 +150,7 @@ footer{padding:13px 0;color:var(--mute);font-size:12px}
 <div id="summaryBody" class="modal-body"></div>
 </div>
 </div>
+<script src="/static/notifications.js"></script>
 <script>
 const $=id=>document.getElementById(id), labels={NORMAL:'正常',MARKET_WIDE:'普放量',LIKELY_BUY:'疑似增持',LIKELY_SELL:'疑似减持',HIGH_CHURN:'放量分歧',CONTROL:'对照组',UNKNOWN:'待更新'}
 const esc=value=>String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]))
@@ -158,15 +159,17 @@ const mult=v=>fmt(v,2,'×'),yi=v=>v==null?'—':fmt(v/1e8),tone=v=>v>0?'up':v<0?
 const signed=(v,n=2,s='')=>'<span class="'+tone(v)+'">'+fmt(v,n,s,true)+'</span>'
 const badge=r=>'<span class="pill '+esc(r.signal_label)+'">'+esc(labels[r.signal_label])+'</span>'
 let target='index:CSI300',points=[],timer=1,seq=0,hover=null,busy=false,stamp='',pending=false
-const popupList=$('popupList'),popupPref='monitor.popups',popupAutoCloseMs=60000,alertPopups=new Map()
-let alertPopupTimer=null
-let popupsEnabled=true,seenAlertId=null,pulseDate='',resyncBaseline=false
-let summarySeenInit=false,seenSummaryKey='',readSummaryKey='',notifiedSummaryDate='',currentSummary=null,lastSnapshot=null,summarySeq=0
-const seenPulses=new Set()
-try{popupsEnabled=localStorage.getItem(popupPref)!=='off'}catch{}
+const popupList=$('popupList'),popupPref='monitor.popups',popupAutoCloseMs=60000,popupNodes=new Map()
+let alertPopupTimer=null,currentSummary=null,lastSnapshot=null,summarySeq=0
+let initialPopupsEnabled=true
+try{initialPopupsEnabled=localStorage.getItem(popupPref)!=='off'}catch{}
+const notifications=MonitorNotifications.createNotificationController({
+ enabled:initialPopupsEnabled,maxItems:4,autoCloseMs:popupAutoCloseMs
+})
 function updateToggle(){
- $('popupToggle').textContent=popupsEnabled?'弹窗：开':'弹窗：关'
- $('popupToggle').setAttribute('aria-pressed',String(popupsEnabled))
+ const enabled=notifications.getState().enabled
+ $('popupToggle').textContent=enabled?'弹窗：开':'弹窗：关'
+ $('popupToggle').setAttribute('aria-pressed',String(enabled))
 }
 function updatePopupBar(){
  const count=popupList.childElementCount
@@ -174,47 +177,18 @@ function updatePopupBar(){
  $('popupBar').hidden=count<2
  $('popupCount').innerHTML='当前 '+esc(count)+' 条提醒'
 }
-function armAlertPopupClose(card,close){
- alertPopups.set(card,close)
- if(alertPopupTimer!==null)clearTimeout(alertPopupTimer)
+function cancelAlertBatchTimer(){
+ if(alertPopupTimer!==null){clearTimeout(alertPopupTimer);alertPopupTimer=null}
+}
+function armAlertBatchTimer(){
+ cancelAlertBatchTimer()
  alertPopupTimer=setTimeout(()=>{
   alertPopupTimer=null
-  for(const [item,closeItem] of [...alertPopups])closeItem()
+  syncNotifications(notifications.expireAlertBatch())
  },popupAutoCloseMs)
 }
-function cancelAlertPopupClose(card){
- alertPopups.delete(card)
- if(!alertPopups.size&&alertPopupTimer!==null){clearTimeout(alertPopupTimer);alertPopupTimer=null}
-}
-function addPopup(card){
- popupList.prepend(card)
- if(popupList.childElementCount>4){const old=popupList.lastElementChild;cancelAlertPopupClose(old);old.remove()}
- updatePopupBar()
- $('popups').scrollTop=0
-}
-function clearPopups(){
- if(alertPopupTimer!==null){clearTimeout(alertPopupTimer);alertPopupTimer=null}
- alertPopups.clear()
- popupList.replaceChildren()
- updatePopupBar()
-}
-updateToggle()
-$('popupToggle').onclick=()=>{
- popupsEnabled=!popupsEnabled
- try{localStorage.setItem(popupPref,popupsEnabled?'on':'off')}catch{}
- updateToggle()
- if(!popupsEnabled)return clearPopups()
- resyncBaseline=true
- return poll(true)
-}
-$('popupClear').onclick=clearPopups
-document.addEventListener('keydown',e=>{
- if(e.key!=='Escape')return
- if(!$('summaryModal').hidden){$('summaryModal').hidden=true;return}
- clearPopups()
-})
-
-function showPopup(r,pulse,demo=false){
+function buildAlertCard(entry){
+ const r=entry.data,pulse=entry.pulse,demo=entry.demo
  const card=document.createElement('article')
  card.className='popup '+(pulse?'blue':esc(r.signal_label))
  card.innerHTML=`<div class="flex">
@@ -230,57 +204,76 @@ function showPopup(r,pulse,demo=false){
   <span><small>方向分</small>${esc(fmt(r.direction_score,1,'',true))}</span>
   <button class="view">查看分时</button>
  </div><p>${esc(r.summary)}</p>`
- function close(){cancelAlertPopupClose(card);card.remove();updatePopupBar()}
+ const close=()=>syncNotifications(notifications.dismiss(entry.id))
  card.querySelector('.close').onclick=close
  card.querySelector('.view').onclick=()=>{
   choose(r.targetValue)
   $('plot').scrollIntoView({block:'center'})
   close()
  }
- addPopup(card)
- armAlertPopupClose(card,close)
+ return card
 }
-$('popupTest').onclick=()=>showPopup({
- name:'华泰柏瑞沪深300ETF',code:'510300',targetValue:'510300',trade_date:pulseDate||'2026-01-07',trigger_time:'10:06:15',
- signal_label:'LIKELY_BUY',pulse_5m_multiple:3.28,cum_multiple:1.85,excess_amt_yi:2.36,
- iopv_prem_pct:.052,direction_score:32.6,summary:'示例数据，仅供演练。查看分时将打开该 ETF 的实际行情。'
-},true,true)
-
-function showSummaryNotice(meta){
+function buildSummaryNoticeCard(entry){
+ const meta=entry.data
  const notice=document.createElement('article')
  notice.className='popup summary-notice'
  notice.innerHTML=`<div class="flex"><span class="pill warn">今日收盘总结已生成</span><small>${esc(meta.trade_date)}</small><button class="close" aria-label="关闭">×</button></div>
  <p style="margin-top:6px">${esc(meta.headline||'已完成收盘数据汇总，点击查看完整复盘。')}</p>
  <div class="actions"><button class="view">查看复盘</button></div>`
- function close(){notice.remove();updatePopupBar()}
+ const close=()=>syncNotifications(notifications.dismiss(entry.id))
  notice.querySelector('.close').onclick=close
  notice.querySelector('.view').onclick=()=>{close();openSummaryModal(meta.trade_date)}
- addPopup(notice)
+ return notice
 }
-function monitorSummary(s){
- lastSnapshot=s
- if(!s.updated_at||s.stale===true||!s.trade_date)return
- const meta=s.latest_summary
- const key=meta&&meta.is_final?(meta.trade_date+'@'+(meta.generated_at||'')):''
- const isTodayFinal=!!(meta&&meta.is_final&&meta.trade_date===s.trade_date)
- if(!summarySeenInit){
-  summarySeenInit=true
-  seenSummaryKey=key
-  if(isTodayFinal)notifiedSummaryDate=meta.trade_date
-  $('summaryDot').hidden=!(isTodayFinal&&key!==readSummaryKey)
-  return
+function syncNotifications(effect){
+ if(!effect)return
+ if(effect.summaryDotVisible!==null&&effect.summaryDotVisible!==undefined){
+  $('summaryDot').hidden=!effect.summaryDotVisible
  }
- if(key&&key!==seenSummaryKey){
-  seenSummaryKey=key
-  if(isTodayFinal){
-   $('summaryDot').hidden=(key===readSummaryKey)
-   if(popupsEnabled&&notifiedSummaryDate!==meta.trade_date){
-    notifiedSummaryDate=meta.trade_date
-    showSummaryNotice(meta)
+ if(effect.changed){
+  const currentItems=notifications.getItems()
+  const activeIds=new Set(currentItems.map(entry=>entry.id))
+  for(const [id,node] of [...popupNodes]){
+   if(!activeIds.has(id)){node.remove();popupNodes.delete(id)}
+  }
+  for(let i=currentItems.length-1;i>=0;i--){
+   const entry=currentItems[i]
+   let node=popupNodes.get(entry.id)
+   if(!node){
+    node=entry.kind==='summary'?buildSummaryNoticeCard(entry):buildAlertCard(entry)
+    popupNodes.set(entry.id,node)
+    popupList.prepend(node)
    }
   }
+  updatePopupBar()
+  $('popups').scrollTop=0
  }
+ if(effect.resetAlertTimer)armAlertBatchTimer()
+ else if(effect.cancelAlertTimer)cancelAlertBatchTimer()
 }
+function clearPopups(){
+ syncNotifications(notifications.clearAll())
+}
+updateToggle()
+$('popupToggle').onclick=()=>{
+ const next=!notifications.getState().enabled
+ try{localStorage.setItem(popupPref,next?'on':'off')}catch{}
+ const effect=notifications.setEnabled(next)
+ updateToggle()
+ syncNotifications(effect)
+ if(effect.needsPoll)return poll(true)
+}
+$('popupClear').onclick=clearPopups
+document.addEventListener('keydown',e=>{
+ if(e.key!=='Escape')return
+ if(!$('summaryModal').hidden){$('summaryModal').hidden=true;return}
+ clearPopups()
+})
+$('popupTest').onclick=()=>syncNotifications(notifications.pushDemoAlert({
+ name:'华泰柏瑞沪深300ETF',code:'510300',targetValue:'510300',trade_date:lastSnapshot?.trade_date||'2026-01-07',trigger_time:'10:06:15',
+ signal_label:'LIKELY_BUY',pulse_5m_multiple:3.28,cum_multiple:1.85,excess_amt_yi:2.36,
+ iopv_prem_pct:.052,direction_score:32.6,summary:'示例数据，仅供演练。查看分时将打开该 ETF 的实际行情。'
+}))
 function setSummaryMsg(text=''){
  $('summaryMsg').textContent=text
  $('summaryMsg').hidden=!text
@@ -296,13 +289,8 @@ function renderSummary(data){
  $('summaryComp').textContent=mode+' · '+(comp.label||'')
  $('summaryComp').className='pill '+(data.is_final?'down':'warn')
  if(data.is_final&&data.trade_date){
-  const key=data.trade_date+'@'+(data.generated_at||'')
-  readSummaryKey=key
-  if(lastSnapshot&&lastSnapshot.trade_date===data.trade_date){
-   seenSummaryKey=key
-   notifiedSummaryDate=data.trade_date
-  }
-  $('summaryDot').hidden=true
+  const res=notifications.markSummaryRead(data)
+  $('summaryDot').hidden=!res.summaryDotVisible
  }
  const sessions=data.sessions||[]
  const maxEx=Math.max(1,...sessions.map(x=>Math.abs(x.excess_amt_yi||0)))
@@ -335,13 +323,16 @@ function renderSummary(data){
  const highs=(data.highlights||[]).map(h=>`<li><span><small>${esc(h.trigger_time)}</small> ${badge(h)} ${esc(h.summary)}</span><span>${h.pulse_5m_multiple!=null?esc(mult(h.pulse_5m_multiple)):''}</span></li>`).join('')||'<li><span class="muted">当日无方向性异动预警</span></li>'
  const t1Items=(t1.items||[]).map(i=>`<li><span><b>${esc(i.code)}</b> ${esc(i.name)}</span><span>${signed(i.delta_shares_yi,3,' 亿份')} · 粗估 ${signed(i.est_flow_yi,2,' 亿')}</span></li>`).join('')
  const verdictClass={confirmed:'down',diverged:'up',neutral:'warn',pending:'blue'}[t1.verdict]||'blue'
+ const coreTotal=comp.core_total??12
+ const amtCov=comp.core_amt_coverage
+ const coreAmtTitle=(amtCov!=null&&amtCov<coreTotal)?`核心已确认成交额（${amtCov}/${coreTotal} 只）`:`核心 ${coreTotal} 只成交额`
  $('summaryBody').innerHTML=`
   <div class="summary-banner">
    <p>${esc(data.headline||'暂无结论')}</p>
-   <small>生成时间 ${esc(data.generated_at||'—')} · 行情时点 ${esc(data.quote_time||'—')} · 基准 ${esc(comp.baseline_days??0)} 日 · 满 48 柱 ${esc(comp.bars_full_count??0)}/${esc(comp.core_total??12)} · 盘口采样 ${esc(comp.snapshot_count??0)} 条</small>
+   <small>生成时间 ${esc(data.generated_at||'—')} · 行情时点 ${esc(data.quote_time||'—')} · 基准 ${esc(comp.baseline_days??0)} 日 · 满 48 柱 ${esc(comp.bars_full_count??0)}/${esc(coreTotal)} · 盘口采样 ${esc(comp.snapshot_count??0)} 条</small>
   </div>
   <div class="summary-kpis">
-   <div class="kpi"><small>核心 12 只成交额</small><strong>${esc(fmt(ov.core_amt_yi,2,' 亿'))}</strong><span class="sub">20 日基准 ${esc(fmt(ov.core_base_amt_yi,2,' 亿'))}</span></div>
+   <div class="kpi"><small>${esc(coreAmtTitle)}</small><strong>${esc(fmt(ov.core_amt_yi,2,' 亿'))}</strong><span class="sub">20 日基准 ${esc(fmt(ov.core_base_amt_yi,2,' 亿'))}</span></div>
    <div class="kpi"><small>全天总倍量 / 净超额</small><strong>${esc(mult(ov.core_multiple))}</strong><span class="sub">${signed(ov.core_excess_amt_yi,2,' 亿')}</span></div>
    <div class="kpi"><small>全天剪刀差 / 方向分</small><strong>${esc(mult(ov.overall_spread))}</strong><span class="sub">对照 ${esc(mult(ov.control_median_multiple))} · 方向 ${signed(ov.overall_direction_score,1)}</span></div>
    <div class="kpi"><small>方向异动预警</small><strong>${esc(ov.alert_count??0)} 条</strong><span class="sub">买 ${esc(ov.buy_alert_count??0)} / 卖 ${esc(ov.sell_alert_count??0)} / 分歧 ${esc(ov.churn_alert_count??0)}</span></div>
@@ -464,60 +455,6 @@ $('summaryDownload').onclick=()=>{
  link.href='/api/summary?'+summaryQuery()+'&format=md&download=1'
  link.click()
 }
-
-// 与后端交易分钟对齐，09:35:00 归入第一根柱，09:35:01 进入下一根。
-function pulseSlot(time){
- const [h,m,sec=0]=time.split(':').map(Number)
- const minute=h*60+m+sec/60
- return Math.ceil(Math.max(1,Math.min(120,minute-570)+Math.max(0,Math.min(120,minute-780)))/5)
-}
-function monitorAlerts(s){
- if(s.trade_date&&pulseDate!==s.trade_date){
-  if(pulseDate)clearPopups()
-  pulseDate=s.trade_date
-  seenPulses.clear()
- }
- if(!s.updated_at||s.stale===true||!s.trade_date)return
- const previous=seenAlertId??0
- const maxId=s.alerts.length?Math.max(...s.alerts.map(r=>r.id)):previous
- const rollback=maxId<previous
- if(rollback)seenPulses.clear()
- const notify=popupsEnabled&&seenAlertId!==null&&!resyncBaseline&&!rollback
- seenAlertId=maxId
- resyncBaseline=false
- const pulses=new Map(),rows=new Map()
- for(const [scope,items] of [['index',s.indices],['etf',s.etfs]]){
-  for(const r of items){
-   if(r.is_control||!r.eligible||r.stale)continue
-   const targetValue=scope==='index'?'index:'+r.code:r.code
-   rows.set(targetValue,r)
-   if(Number.isFinite(r.pulse_5m_multiple)&&r.pulse_5m_multiple>=s.thresholds.pulse){
-    const trigger_time=r.quote_time||s.quote_time||s.updated_at.slice(11)
-    const key=targetValue+'@'+pulseSlot(trigger_time)
-    if(seenPulses.has(key))continue
-    seenPulses.add(key)
-    if(notify)pulses.set(targetValue,{...r,targetValue,trade_date:s.trade_date,trigger_time,pulse:true})
-   }
-  }
- }
- if(!notify)return
- const events=[]
- for(const alert of s.alerts){
-  if(alert.id<=previous||alert.trade_date!==s.trade_date)continue
-  if(alert.scope_type!=='index'&&alert.scope_type!=='etf')continue
-  const targetValue=alert.scope_type==='index'?'index:'+alert.scope_key:alert.scope_key
-  const row=rows.get(targetValue)
-  if(!row)continue
-  // 同标的可能积累多个时刻的预警，只有同一笔行情可以共用脉冲数据。
-  const current=alert.trigger_time===row.quote_time?pulses.get(targetValue):null
-  if(current)pulses.delete(targetValue)
-  events.push({...current,...alert,targetValue,name:row.name||alert.scope_key,code:alert.scope_key,
-   pulse:!!current,pulse_5m_multiple:current?.pulse_5m_multiple??alert.pulse_5m_multiple})
- }
- events.push(...pulses.values())
- events.sort((a,b)=>(a.trigger_time||'').localeCompare(b.trigger_time||'')||(a.id||0)-(b.id||0))
- for(const event of events.slice(-4))showPopup(event,event.pulse)
-}
 async function api(path,method='GET'){
  const res=await fetch('/api/'+path,{method})
  if(!res.ok){
@@ -635,7 +572,8 @@ async function poll(force=false){
   const s=await api('snapshot')
   if(id!==pollId)return
   if(s.updated_at!==stamp){pending=false;stamp=s.updated_at}
-  render(s);monitorAlerts(s);monitorSummary(s);await loadCurve()
+  lastSnapshot=s
+  render(s);syncNotifications(notifications.ingestSnapshot(s));await loadCurve()
   if(id===pollId)timer=pending||!s.updated_at?2:s.interval
  }catch(e){if(id===pollId){$('notice').textContent=e.message;timer=4}}
  finally{if(id===pollId)busy=false}

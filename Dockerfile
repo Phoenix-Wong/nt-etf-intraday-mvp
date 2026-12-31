@@ -10,7 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 RUN mkdir -p /app/data
-COPY config.py fetcher.py analyzer.py summary.py db.py server.py ./
+COPY config.py fetcher.py analyzer.py summary.py db.py monitor.py server.py ./
 COPY static/ ./static/
 
 EXPOSE 8765

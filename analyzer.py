@@ -1,5 +1,6 @@
 import math
 from statistics import median
+from typing import NamedTuple
 
 from config import (CONTROLS, CUM_THRESHOLD, INDICES, POOL, PULSE_THRESHOLD,
                     SCORE_THRESHOLD, SPREAD_THRESHOLD)
@@ -8,13 +9,32 @@ SLOTS = range(5, 241, 5)
 LABELS = dict(NORMAL='常规波动', MARKET_WIDE='全市场普放量', HIGH_CHURN='放量分歧，待复核',
               LIKELY_BUY='疑似托底增持', LIKELY_SELL='疑似控市减持', UNKNOWN='数据不足',
               CONTROL='对照组')
+PHASE_STATUS = dict(weekend='已收盘', close='已收盘', auction='盘前',
+                    **{'break': '午休', 'continuous': '交易中'})
 ALERTS = {'HIGH_CHURN','LIKELY_BUY','LIKELY_SELL'}
+
+
+class BaselineSlot(NamedTuple):
+    cum: float
+    bar: float
+    days: int
+
+
+def finite_num(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
 
 
 def minute(hm):
     h, m, *s = map(int, hm.split(':'))
     t = h*60 + m + (s[0]/60 if s else 0)
     return max(1, min(120, t-570) + max(0, min(120, t-780)))
+
+
+def slot_end(t):
+    return min(240, max(5, math.ceil(t/5)*5))
 
 
 def clock(mm):
@@ -37,6 +57,23 @@ def phase(ts):
     return 'close' if hm >= '15:00:00' else 'continuous'
 
 
+def market_status(dt):
+    return PHASE_STATUS[phase(dt)]
+
+
+def is_quote_stale(ts, latest, now):
+    return ((latest - ts).total_seconds() > 90
+            or (phase(now) == 'continuous' and (now - ts).total_seconds() > 90))
+
+
+def is_snapshot_stale(latest, now):
+    if not latest:
+        return True
+    return (now.date() != latest.date()
+            or (phase(now) == 'continuous' and (now - latest).total_seconds() > 90)
+            or (phase(now) == 'close' and phase(latest) != 'close'))
+
+
 def official(ts, now):
     if ts.date() != now.date() or ts > now:
         return False
@@ -55,7 +92,7 @@ def baseline(days, date):
     for slot in SLOTS:
         bars = [days[d][slot] for d in complete]
         totals = [a+b for a,b in zip(totals,bars)]
-        result[slot] = (median(totals), median(bars), len(complete))
+        result[slot] = BaselineSlot(median(totals), median(bars), len(complete))
     return result
 
 
@@ -64,21 +101,31 @@ def interpolate(base, t):
         return None
     t = max(0, min(240, t))
     left = min(235, int(t//5)*5)
-    a = base[left][0] if left else 0
-    return a + (base[left+5][0]-a)*(t-left)/5
+    a = base[left].cum if left else 0
+    return a + (base[left+5].cum-a)*(t-left)/5
 
 
 def ratio(a,b):
     return a/b if a is not None and b and b > 0 else None
 
 
-def pulse(amount, bars, base, t):
-    end = math.ceil(t/5)*5
-    start = end-5
-    if end not in base or any(not valid_amount(bars.get(k)) for k in range(5,end,5)):
+def open_slot_delta(amount, bars, base, t):
+    if amount is None or t is None or t <= 0:
         return None
-    delta = amount - sum(bars[k] for k in range(5,end,5))
-    return ratio(delta, base[end][1]*(t-start)/5) if delta >= 0 else None
+    end = slot_end(t)
+    start = end - 5
+    if end not in base or any(not valid_amount(bars.get(k)) for k in range(5, end, 5)):
+        return None
+    delta = amount - sum(bars[k] for k in range(5, end, 5))
+    scaled_ref = base[end].bar * (t - start) / 5
+    if delta < 0 or scaled_ref <= 0:
+        return None
+    return end, delta, scaled_ref
+
+
+def pulse(amount, bars, base, t):
+    live = open_slot_delta(amount, bars, base, t)
+    return ratio(live[1], live[2]) if live else None
 
 
 def spread(group, multiple, controls):
@@ -146,9 +193,9 @@ def analyze(quotes,bases,bars,t):
         r = dict.fromkeys(['price','pct_chg','iopv','iopv_prem_pct','active_buy_pct','ob_imbalance_pct'])
         r.update(info)
         r.update(q)
-        r.update(minute=mm,eligible=eligible,cum_amt=amt,base_cum_amt=ref,cum_multiple=ratio(amt,ref),
+        r.update(minute=mm,slot_mm=slot_end(mm) if mm else 0,eligible=eligible,cum_amt=amt,base_cum_amt=ref,cum_multiple=ratio(amt,ref),
                  pulse_5m_multiple=pulse(amt,bars.get(code,{}),base,mm) if eligible and mm and amt is not None else None,
-                 direction_score=direction_score(q) if eligible else None,sample_days=base[5][2] if base else 0,
+                 direction_score=direction_score(q) if eligible else None,sample_days=base[5].days if base else 0,
                  order_book_imbalance_pct=q.get('ob_imbalance_pct'))
         rows.append(r)
     controls = {r['code']:r['cum_multiple'] for r in rows if r['is_control'] and r['eligible']}
@@ -158,13 +205,13 @@ def analyze(quotes,bases,bars,t):
         amt,ref = (total(r[k] for r in members) for k in ('cum_amt','base_cum_amt'))
         valid = [r for r in members if r['eligible'] and r['cum_amt'] is not None]
         ready = len(valid)==len(members)
-        slots = {math.ceil(r['minute']/5)*5 for r in valid}
+        slots = {r['slot_mm'] for r in valid if r['slot_mm']}
         slot = next(iter(slots),0)
-        weights = [bases[r['code']][slot][1] if slot and bases.get(r['code']) else 0 for r in members]
+        weights = [bases[r['code']][slot].bar if slot and bases.get(r['code']) else 0 for r in members]
         pulses = [r['pulse_5m_multiple'] for r in members]
         p = None if not ready or len(slots)!=1 or None in pulses else ratio(sum(x*w for x,w in zip(pulses,weights)),sum(weights))
         groups.append(dict(index=key,code=key,name=name,is_control=False,cum_amt=amt,base_cum_amt=ref,
-                           cum_multiple=ratio(amt,ref),pulse_5m_multiple=p,
+                           cum_multiple=ratio(amt,ref),pulse_5m_multiple=p,slot_mm=slot if len(slots)==1 else 0,
                            eligible=ready,quote_time=max((r.get('quote_time','') for r in valid),default=''),
                            stale=any(r.get('stale') for r in members),
                            anomaly_count=sum(abnormal(r['cum_multiple'],r['pulse_5m_multiple']) for r in valid),
